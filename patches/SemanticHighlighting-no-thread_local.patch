@@ -1,0 +1,14 @@
+diff --git a/clang-tools-extra/clangd/SemanticHighlighting.cpp b/clang-tools-extra/clangd/SemanticHighlighting.cpp
+index 5d9336fa6..8d1dde8d1 100644
+--- a/clang-tools-extra/clangd/SemanticHighlighting.cpp
++++ b/clang-tools-extra/clangd/SemanticHighlighting.cpp
+@@ -1055,8 +1055,7 @@ getSemanticHighlightings(ParsedAST &AST, bool IncludeInactiveRegionTokens) {
+ 
+           const auto SymbolTags = computeSymbolTags(*Decl);
+ 
+-          static const thread_local llvm::DenseMap<SymbolTag,
+-                                                   HighlightingModifier>
++          static const llvm::DenseMap<SymbolTag, HighlightingModifier>
+               TagModifierMap = {
+                   {SymbolTag::Deprecated, HighlightingModifier::Deprecated},
+                   {SymbolTag::ReadOnly, HighlightingModifier::Readonly},

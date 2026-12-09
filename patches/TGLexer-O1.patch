@@ -1,0 +1,14 @@
+diff --git a/llvm/lib/TableGen/CMakeLists.txt b/llvm/lib/TableGen/CMakeLists.txt
+index 0f9284c8b..39531b832 100644
+--- a/llvm/lib/TableGen/CMakeLists.txt
++++ b/llvm/lib/TableGen/CMakeLists.txt
+@@ -20,3 +20,9 @@ add_llvm_component_library(LLVMTableGen
+   LINK_COMPONENTS
+   Support
+   )
++
++# z/OS: IBM Open XL C/C++ 2.1 miscompiles the TGLexer::LexToken() loop at
++# -O2 and higher; the resulting tblgen tools hang on any record definition.
++if (CMAKE_SYSTEM_NAME STREQUAL "OS390")
++  set_source_files_properties(TGLexer.cpp PROPERTIES COMPILE_OPTIONS "-O1")
++endif()

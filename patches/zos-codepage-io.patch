@@ -1,5 +1,5 @@
 diff --git a/llvm/lib/Support/AutoConvert.cpp b/llvm/lib/Support/AutoConvert.cpp
-index 4f534bb7a..1beab3e0e 100644
+index 4f534bb7a..14a8f48e5 100644
 --- a/llvm/lib/Support/AutoConvert.cpp
 +++ b/llvm/lib/Support/AutoConvert.cpp
 @@ -15,6 +15,8 @@
@@ -11,7 +11,7 @@ index 4f534bb7a..1beab3e0e 100644
  #include <fcntl.h>
  #include <sys/stat.h>
  #include <unistd.h>
-@@ -33,6 +35,98 @@ int disablezOSAutoConversion(int FD) {
+@@ -33,6 +35,115 @@ int disablezOSAutoConversion(int FD) {
    return fcntl(FD, F_CONTROL_CVT, &Convert);
  }
  
@@ -66,41 +66,58 @@ index 4f534bb7a..1beab3e0e 100644
 +  return true;
 +}
 +
-+// Whether the untagged regular file open on FD holds IBM-1047 text, by
-+// __UNTAGGED_READ_MODE as ZOSLIB uses it: STRICT: never (no conversion);
-+// V6 or ASCII: always; otherwise (AUTO, the default): unless its first 4K
-+// bytes are ASCII or UTF-8 text. ZOSLIB's own detection is not used: it
-+// takes a file for IBM-1047 only if every byte is in the invariant character
-+// set, so that a single national character (a-umlaut, sharp s, not sign, ...)
-+// makes it read an EBCDIC file unconverted.
++// The first 4K bytes of the untagged regular file open on FD, and one more
++// byte to tell whether the file goes on: the sample that both the read path
++// (enablezOSAutoConversion()) and the write path (copyFileTagAttributes())
++// decide on. Returns the number of bytes read, or -1.
++static const size_t UntaggedSampleSize = 4096;
++static ssize_t
++readUntaggedSample(int FD, unsigned char (&Buf)[UntaggedSampleSize + 1]) {
++  // The detection needs the raw bytes; pread() keeps the file offset.
++  disablezOSAutoConversion(FD);
++  return pread(FD, Buf, sizeof(Buf), 0);
++}
++
++// Whether a sample holds binary data (e.g. a clangd index shard): a NUL byte
++// in the first 4K. Text in any code page that clang reads has none.
++static bool isBinarySample(const unsigned char *Buf, ssize_t Len) {
++  if (Len <= 0)
++    return false;
++  size_t N = static_cast<size_t>(Len);
++  return memchr(Buf, 0, N < UntaggedSampleSize ? N : UntaggedSampleSize);
++}
++
++// Whether the untagged regular file open on FD holds IBM-1047 text. Binary
++// data (see isBinarySample()) never does: it is read and written as it is,
++// whatever __UNTAGGED_READ_MODE says. Otherwise, by __UNTAGGED_READ_MODE as
++// ZOSLIB uses it: STRICT: never (no conversion); V6 or ASCII: always;
++// otherwise (AUTO, the default): unless its first 4K bytes are ASCII or UTF-8
++// text. ZOSLIB's own detection is not used: it takes a file for IBM-1047 only
++// if every byte is in the invariant character set, so that a single national
++// character (a-umlaut, sharp s, not sign, ...) makes it read an EBCDIC file
++// unconverted.
 +static bool isUntaggedFileEBCDIC(int FD) {
 +  const char *Mode = getenv("__UNTAGGED_READ_MODE");
 +  if (Mode && strcmp(Mode, "STRICT") == 0)
 +    return false;
-+  if (Mode && (strcmp(Mode, "V6") == 0 || strcmp(Mode, "ASCII") == 0))
-+    return true;
-+  // The detection needs the raw bytes; pread() keeps the file offset.
-+  disablezOSAutoConversion(FD);
-+  // Read one byte more than is checked to tell whether the file goes on.
-+  unsigned char Buf[4096 + 1];
-+  ssize_t Len = pread(FD, Buf, sizeof(Buf), 0);
++  unsigned char Buf[UntaggedSampleSize + 1];
++  ssize_t Len = readUntaggedSample(FD, Buf);
 +  if (Len <= 0)
 +    return true;
-+  // Binary data (see isUntaggedFileBinary()) is read as it is.
-+  if (memchr(Buf, 0, static_cast<size_t>(Len)))
++  if (isBinarySample(Buf, Len))
 +    return false;
++  if (Mode && (strcmp(Mode, "V6") == 0 || strcmp(Mode, "ASCII") == 0))
++    return true;
 +  bool AtEOF = static_cast<size_t>(Len) < sizeof(Buf);
-+  return !isASCIIOrUTF8Text(Buf, AtEOF ? static_cast<size_t>(Len) : 4096,
-+                            AtEOF);
++  return !isASCIIOrUTF8Text(
++      Buf, AtEOF ? static_cast<size_t>(Len) : UntaggedSampleSize, AtEOF);
 +}
 +
-+// Whether an untagged file holds binary data (e.g. a clangd index shard): a
-+// NUL byte in its first 4K. Text in any code page that clang reads has none.
++// Whether an untagged file holds binary data, from the same sample as
++// isUntaggedFileEBCDIC().
 +static bool isUntaggedFileBinary(int FD) {
-+  disablezOSAutoConversion(FD);
-+  unsigned char Buf[4096];
-+  ssize_t Len = pread(FD, Buf, sizeof(Buf), 0);
-+  return Len > 0 && memchr(Buf, 0, static_cast<size_t>(Len));
++  unsigned char Buf[UntaggedSampleSize + 1];
++  return isBinarySample(Buf, readUntaggedSample(FD, Buf));
 +}
 +
 +static bool isStdHandle(int FD) {
@@ -110,7 +127,7 @@ index 4f534bb7a..1beab3e0e 100644
  int restorezOSStdHandleAutoConversion(int FD) {
    assert(FD == STDIN_FILENO || FD == STDOUT_FILENO || FD == STDERR_FILENO);
    if (savedStdHandleAutoConversionMode[FD] == -1)
-@@ -60,8 +154,27 @@ int enablezOSAutoConversion(int FD) {
+@@ -60,8 +171,27 @@ int enablezOSAutoConversion(int FD) {
    // problems related to UTF-8 tagged source files.
    // When the pccsid is not ISO8859-1, autoconversion is still needed.
    if (Query.pccsid == CCSID_ISO8859_1 &&
@@ -140,7 +157,7 @@ index 4f534bb7a..1beab3e0e 100644
  
    // Save the state of std handles before we make changes to it.
    if ((FD == STDIN_FILENO || FD == STDOUT_FILENO || FD == STDERR_FILENO) &&
-@@ -156,13 +269,58 @@ std::error_code llvm::copyFileTagAttributes(const std::string &Source,
+@@ -156,13 +286,58 @@ std::error_code llvm::copyFileTagAttributes(const std::string &Source,
    if (stat(Source.c_str(), &SourceAttributes) == -1)
      return std::error_code(errno, std::generic_category());
  

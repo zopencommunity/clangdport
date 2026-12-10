@@ -1,5 +1,5 @@
 diff --git a/llvm/lib/Support/AutoConvert.cpp b/llvm/lib/Support/AutoConvert.cpp
-index 4f534bb7a..288b3f0b8 100644
+index 4f534bb7a..1beab3e0e 100644
 --- a/llvm/lib/Support/AutoConvert.cpp
 +++ b/llvm/lib/Support/AutoConvert.cpp
 @@ -15,6 +15,8 @@
@@ -11,33 +11,54 @@ index 4f534bb7a..288b3f0b8 100644
  #include <fcntl.h>
  #include <sys/stat.h>
  #include <unistd.h>
-@@ -33,6 +35,62 @@ int disablezOSAutoConversion(int FD) {
+@@ -33,6 +35,98 @@ int disablezOSAutoConversion(int FD) {
    return fcntl(FD, F_CONTROL_CVT, &Convert);
  }
  
 +// Whether Buf is ASCII or UTF-8 text: printable characters, tab, newline,
-+// carriage return and form feed, and well-formed UTF-8 sequences (one may be
-+// cut off at the end of the buffer). EBCDIC text is not: its newline (0x15) is
-+// a control character in ASCII, and its letters are not valid UTF-8.
-+static bool isASCIIOrUTF8Text(const unsigned char *Buf, size_t Len) {
++// vertical tab, form feed and carriage return, and well-formed UTF-8 sequences
++// (no overlong forms, surrogates or code points above U+10FFFF). A sequence
++// may be cut off at the end of Buf only if the file goes on (!AtEOF). EBCDIC
++// text is not: its newline (0x15) is a control character in ASCII, and its
++// letters are not valid UTF-8.
++static bool isASCIIOrUTF8Text(const unsigned char *Buf, size_t Len,
++                              bool AtEOF) {
 +  for (size_t I = 0; I < Len;) {
 +    unsigned char C = Buf[I];
 +    if (C < 0x80) {
-+      if (C < 0x20 && C != '\t' && C != '\n' && C != '\r' && C != '\f')
++      if (C < 0x20 && C != '\t' && C != '\n' && C != '\v' && C != '\f' &&
++          C != '\r')
 +        return false;
 +      if (C == 0x7F)
 +        return false;
 +      ++I;
 +      continue;
 +    }
-+    size_t N = (C & 0xE0) == 0xC0 ? 1 : (C & 0xF0) == 0xE0 ? 2
-+             : (C & 0xF8) == 0xF0 ? 3 : 0;
-+    if (N == 0 || C == 0xC0 || C == 0xC1)
++    // Number of continuation bytes, and the range of the first one.
++    size_t N;
++    unsigned char Lo = 0x80, Hi = 0xBF;
++    if (C >= 0xC2 && C <= 0xDF) {
++      N = 1;
++    } else if (C >= 0xE0 && C <= 0xEF) {
++      N = 2;
++      if (C == 0xE0)
++        Lo = 0xA0; // Overlong.
++      else if (C == 0xED)
++        Hi = 0x9F; // Surrogates.
++    } else if (C >= 0xF0 && C <= 0xF4) {
++      N = 3;
++      if (C == 0xF0)
++        Lo = 0x90; // Overlong.
++      else if (C == 0xF4)
++        Hi = 0x8F; // Above U+10FFFF.
++    } else {
 +      return false;
++    }
 +    for (size_t K = 1; K <= N; ++K) {
 +      if (I + K >= Len)
-+        return true; // Sequence cut off by the end of the buffer.
-+      if ((Buf[I + K] & 0xC0) != 0x80)
++        return !AtEOF; // Cut off by the end of the sample, not of the file.
++      unsigned char B = Buf[I + K];
++      if (B < (K == 1 ? Lo : 0x80) || B > (K == 1 ? Hi : 0xBF))
 +        return false;
 +    }
 +    I += N + 1;
@@ -60,11 +81,26 @@ index 4f534bb7a..288b3f0b8 100644
 +    return true;
 +  // The detection needs the raw bytes; pread() keeps the file offset.
 +  disablezOSAutoConversion(FD);
-+  unsigned char Buf[4096];
++  // Read one byte more than is checked to tell whether the file goes on.
++  unsigned char Buf[4096 + 1];
 +  ssize_t Len = pread(FD, Buf, sizeof(Buf), 0);
 +  if (Len <= 0)
 +    return true;
-+  return !isASCIIOrUTF8Text(Buf, static_cast<size_t>(Len));
++  // Binary data (see isUntaggedFileBinary()) is read as it is.
++  if (memchr(Buf, 0, static_cast<size_t>(Len)))
++    return false;
++  bool AtEOF = static_cast<size_t>(Len) < sizeof(Buf);
++  return !isASCIIOrUTF8Text(Buf, AtEOF ? static_cast<size_t>(Len) : 4096,
++                            AtEOF);
++}
++
++// Whether an untagged file holds binary data (e.g. a clangd index shard): a
++// NUL byte in its first 4K. Text in any code page that clang reads has none.
++static bool isUntaggedFileBinary(int FD) {
++  disablezOSAutoConversion(FD);
++  unsigned char Buf[4096];
++  ssize_t Len = pread(FD, Buf, sizeof(Buf), 0);
++  return Len > 0 && memchr(Buf, 0, static_cast<size_t>(Len));
 +}
 +
 +static bool isStdHandle(int FD) {
@@ -74,7 +110,7 @@ index 4f534bb7a..288b3f0b8 100644
  int restorezOSStdHandleAutoConversion(int FD) {
    assert(FD == STDIN_FILENO || FD == STDOUT_FILENO || FD == STDERR_FILENO);
    if (savedStdHandleAutoConversionMode[FD] == -1)
-@@ -60,8 +118,27 @@ int enablezOSAutoConversion(int FD) {
+@@ -60,8 +154,27 @@ int enablezOSAutoConversion(int FD) {
    // problems related to UTF-8 tagged source files.
    // When the pccsid is not ISO8859-1, autoconversion is still needed.
    if (Query.pccsid == CCSID_ISO8859_1 &&
@@ -104,7 +140,7 @@ index 4f534bb7a..288b3f0b8 100644
  
    // Save the state of std handles before we make changes to it.
    if ((FD == STDIN_FILENO || FD == STDOUT_FILENO || FD == STDERR_FILENO) &&
-@@ -156,13 +233,54 @@ std::error_code llvm::copyFileTagAttributes(const std::string &Source,
+@@ -156,13 +269,58 @@ std::error_code llvm::copyFileTagAttributes(const std::string &Source,
    if (stat(Source.c_str(), &SourceAttributes) == -1)
      return std::error_code(errno, std::generic_category());
  
@@ -114,16 +150,20 @@ index 4f534bb7a..288b3f0b8 100644
 +  // EBCDIC text, as is otherwise. A character that IBM-1047 cannot represent
 +  // makes the write fail, and writeToOutput() then keeps the original file.
 +  // With __UNTAGGED_READ_MODE=STRICT the code page is unknown: refuse.
++  // Binary data is written as it is, also with STRICT.
 +  if (!SourceAttributes.st_tag.ft_txtflag &&
 +      SourceAttributes.st_tag.ft_ccsid == FT_UNTAGGED &&
 +      S_ISREG(SourceAttributes.st_mode)) {
-+    const char *ReadMode = getenv("__UNTAGGED_READ_MODE");
-+    if (ReadMode && strcmp(ReadMode, "STRICT") == 0)
-+      return std::make_error_code(std::errc::operation_not_supported);
 +    int SourceFD = open(Source.c_str(), O_RDONLY);
 +    if (SourceFD == -1)
 +      return errnoAsErrorCode();
-+    bool EBCDIC = isUntaggedFileEBCDIC(SourceFD);
++    bool Binary = isUntaggedFileBinary(SourceFD);
++    const char *ReadMode = getenv("__UNTAGGED_READ_MODE");
++    if (!Binary && ReadMode && strcmp(ReadMode, "STRICT") == 0) {
++      close(SourceFD);
++      return std::make_error_code(std::errc::operation_not_supported);
++    }
++    bool EBCDIC = !Binary && isUntaggedFileEBCDIC(SourceFD);
 +    close(SourceFD);
 +    if (std::error_code EC =
 +            setzOSFileTag(DestinationFD, FT_UNTAGGED, /*IsText=*/false))

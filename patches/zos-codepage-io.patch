@@ -1,17 +1,18 @@
 diff --git a/llvm/lib/Support/AutoConvert.cpp b/llvm/lib/Support/AutoConvert.cpp
-index 4f534bb7a..14a8f48e5 100644
+index 4f534bb..3b090e6 100644
 --- a/llvm/lib/Support/AutoConvert.cpp
 +++ b/llvm/lib/Support/AutoConvert.cpp
-@@ -15,6 +15,8 @@
+@@ -15,6 +15,9 @@
  
  #include "llvm/Support/AutoConvert.h"
  #include <cassert>
++#include <cerrno>
 +#include <cstdlib>
 +#include <cstring>
  #include <fcntl.h>
  #include <sys/stat.h>
  #include <unistd.h>
-@@ -33,6 +35,115 @@ int disablezOSAutoConversion(int FD) {
+@@ -33,6 +36,122 @@ int disablezOSAutoConversion(int FD) {
    return fcntl(FD, F_CONTROL_CVT, &Convert);
  }
  
@@ -69,55 +70,62 @@ index 4f534bb7a..14a8f48e5 100644
 +// The first 4K bytes of the untagged regular file open on FD, and one more
 +// byte to tell whether the file goes on: the sample that both the read path
 +// (enablezOSAutoConversion()) and the write path (copyFileTagAttributes())
-+// decide on. Returns the number of bytes read, or -1.
++// decide on. Returns the number of bytes read, or -1 with errno set.
 +static const size_t UntaggedSampleSize = 4096;
 +static ssize_t
 +readUntaggedSample(int FD, unsigned char (&Buf)[UntaggedSampleSize + 1]) {
 +  // The detection needs the raw bytes; pread() keeps the file offset.
-+  disablezOSAutoConversion(FD);
-+  return pread(FD, Buf, sizeof(Buf), 0);
++  if (disablezOSAutoConversion(FD) == -1)
++    return -1;
++  ssize_t Len;
++  do
++    Len = pread(FD, Buf, sizeof(Buf), 0);
++  while (Len == -1 && errno == EINTR);
++  return Len;
 +}
 +
 +// Whether a sample holds binary data (e.g. a clangd index shard): a NUL byte
 +// in the first 4K. Text in any code page that clang reads has none.
-+static bool isBinarySample(const unsigned char *Buf, ssize_t Len) {
-+  if (Len <= 0)
-+    return false;
-+  size_t N = static_cast<size_t>(Len);
-+  return memchr(Buf, 0, N < UntaggedSampleSize ? N : UntaggedSampleSize);
++static bool isBinarySample(const unsigned char *Buf, size_t Len) {
++  return memchr(Buf, 0, Len < UntaggedSampleSize ? Len : UntaggedSampleSize);
 +}
 +
-+// Whether the untagged regular file open on FD holds IBM-1047 text. Binary
-+// data (see isBinarySample()) never does: it is read and written as it is,
-+// whatever __UNTAGGED_READ_MODE says. Otherwise, by __UNTAGGED_READ_MODE as
++// What an untagged regular file holds.
++enum class UntaggedData { Text, EBCDIC, Binary };
++
++// Classifies the untagged regular file open on FD from its sample. Binary
++// data (see isBinarySample()) is read and written as it is, whatever
++// __UNTAGGED_READ_MODE says. Text is IBM-1047 by __UNTAGGED_READ_MODE as
 +// ZOSLIB uses it: STRICT: never (no conversion); V6 or ASCII: always;
 +// otherwise (AUTO, the default): unless its first 4K bytes are ASCII or UTF-8
-+// text. ZOSLIB's own detection is not used: it takes a file for IBM-1047 only
-+// if every byte is in the invariant character set, so that a single national
-+// character (a-umlaut, sharp s, not sign, ...) makes it read an EBCDIC file
-+// unconverted.
-+static bool isUntaggedFileEBCDIC(int FD) {
-+  const char *Mode = getenv("__UNTAGGED_READ_MODE");
-+  if (Mode && strcmp(Mode, "STRICT") == 0)
-+    return false;
++// text. An empty file counts as IBM-1047 in AUTO mode, as before. ZOSLIB's own
++// detection is not used: it takes a file for IBM-1047 only if every byte is
++// in the invariant character set, so that a single national character
++// (a-umlaut, sharp s, not sign, ...) makes it read an EBCDIC file unconverted.
++// Returns false with errno set if the sample cannot be read: the caller must
++// not guess an encoding then.
++static bool classifyUntaggedFile(int FD, UntaggedData &Kind) {
 +  unsigned char Buf[UntaggedSampleSize + 1];
 +  ssize_t Len = readUntaggedSample(FD, Buf);
-+  if (Len <= 0)
-+    return true;
-+  if (isBinarySample(Buf, Len))
++  if (Len == -1)
 +    return false;
-+  if (Mode && (strcmp(Mode, "V6") == 0 || strcmp(Mode, "ASCII") == 0))
-+    return true;
-+  bool AtEOF = static_cast<size_t>(Len) < sizeof(Buf);
-+  return !isASCIIOrUTF8Text(
-+      Buf, AtEOF ? static_cast<size_t>(Len) : UntaggedSampleSize, AtEOF);
-+}
-+
-+// Whether an untagged file holds binary data, from the same sample as
-+// isUntaggedFileEBCDIC().
-+static bool isUntaggedFileBinary(int FD) {
-+  unsigned char Buf[UntaggedSampleSize + 1];
-+  return isBinarySample(Buf, readUntaggedSample(FD, Buf));
++  size_t N = static_cast<size_t>(Len);
++  const char *Mode = getenv("__UNTAGGED_READ_MODE");
++  if (isBinarySample(Buf, N))
++    Kind = UntaggedData::Binary;
++  else if (Mode && strcmp(Mode, "STRICT") == 0)
++    Kind = UntaggedData::Text;
++  else if (Mode && (strcmp(Mode, "V6") == 0 || strcmp(Mode, "ASCII") == 0))
++    Kind = UntaggedData::EBCDIC;
++  else if (N == 0)
++    Kind = UntaggedData::EBCDIC;
++  else {
++    bool AtEOF = N < sizeof(Buf);
++    Kind = isASCIIOrUTF8Text(Buf, AtEOF ? N : UntaggedSampleSize, AtEOF)
++               ? UntaggedData::Text
++               : UntaggedData::EBCDIC;
++  }
++  return true;
 +}
 +
 +static bool isStdHandle(int FD) {
@@ -127,7 +135,7 @@ index 4f534bb7a..14a8f48e5 100644
  int restorezOSStdHandleAutoConversion(int FD) {
    assert(FD == STDIN_FILENO || FD == STDOUT_FILENO || FD == STDERR_FILENO);
    if (savedStdHandleAutoConversionMode[FD] == -1)
-@@ -60,8 +171,27 @@ int enablezOSAutoConversion(int FD) {
+@@ -60,8 +179,31 @@ int enablezOSAutoConversion(int FD) {
    // problems related to UTF-8 tagged source files.
    // When the pccsid is not ISO8859-1, autoconversion is still needed.
    if (Query.pccsid == CCSID_ISO8859_1 &&
@@ -146,18 +154,22 @@ index 4f534bb7a..14a8f48e5 100644
 +  }
 +
 +  // Untagged regular files that do not hold EBCDIC text are read as they are
-+  // (see isUntaggedFileEBCDIC()). copyFileTagAttributes() writes them back
++  // (see classifyUntaggedFile()). copyFileTagAttributes() writes them back
 +  // the same way.
 +  if (Query.fccsid == FT_UNTAGGED && !isStdHandle(FD)) {
 +    struct stat Stat;
-+    if (fstat(FD, &Stat) == 0 && S_ISREG(Stat.st_mode) &&
-+        !isUntaggedFileEBCDIC(FD))
-+      return disablezOSAutoConversion(FD);
++    if (fstat(FD, &Stat) == 0 && S_ISREG(Stat.st_mode)) {
++      UntaggedData Kind;
++      if (!classifyUntaggedFile(FD, Kind))
++        return -1;
++      if (Kind != UntaggedData::EBCDIC)
++        return disablezOSAutoConversion(FD);
++    }
 +  }
  
    // Save the state of std handles before we make changes to it.
    if ((FD == STDIN_FILENO || FD == STDOUT_FILENO || FD == STDERR_FILENO) &&
-@@ -156,13 +286,58 @@ std::error_code llvm::copyFileTagAttributes(const std::string &Source,
+@@ -156,13 +298,63 @@ std::error_code llvm::copyFileTagAttributes(const std::string &Source,
    if (stat(Source.c_str(), &SourceAttributes) == -1)
      return std::error_code(errno, std::generic_category());
  
@@ -174,14 +186,19 @@ index 4f534bb7a..14a8f48e5 100644
 +    int SourceFD = open(Source.c_str(), O_RDONLY);
 +    if (SourceFD == -1)
 +      return errnoAsErrorCode();
-+    bool Binary = isUntaggedFileBinary(SourceFD);
-+    const char *ReadMode = getenv("__UNTAGGED_READ_MODE");
-+    if (!Binary && ReadMode && strcmp(ReadMode, "STRICT") == 0) {
-+      close(SourceFD);
-+      return std::make_error_code(std::errc::operation_not_supported);
-+    }
-+    bool EBCDIC = !Binary && isUntaggedFileEBCDIC(SourceFD);
++    // A sample that cannot be read aborts the replacement: guessing an
++    // encoding could replace the original with wrongly converted bytes.
++    UntaggedData Kind;
++    bool Classified = classifyUntaggedFile(SourceFD, Kind);
++    int SavedErrno = errno;
 +    close(SourceFD);
++    if (!Classified)
++      return std::error_code(SavedErrno, std::generic_category());
++    const char *ReadMode = getenv("__UNTAGGED_READ_MODE");
++    if (Kind != UntaggedData::Binary && ReadMode &&
++        strcmp(ReadMode, "STRICT") == 0)
++      return std::make_error_code(std::errc::operation_not_supported);
++    bool EBCDIC = Kind == UntaggedData::EBCDIC;
 +    if (std::error_code EC =
 +            setzOSFileTag(DestinationFD, FT_UNTAGGED, /*IsText=*/false))
 +      return EC;
@@ -220,7 +237,7 @@ index 4f534bb7a..14a8f48e5 100644
  
  #endif //__MVS__
 diff --git a/llvm/lib/Support/raw_ostream.cpp b/llvm/lib/Support/raw_ostream.cpp
-index 341dd5610..1d6d2c6f3 100644
+index 341dd56..1d6d2c6 100644
 --- a/llvm/lib/Support/raw_ostream.cpp
 +++ b/llvm/lib/Support/raw_ostream.cpp
 @@ -1014,8 +1014,18 @@ Error llvm::writeToOutput(StringRef OutputFileName,

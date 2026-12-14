@@ -1,0 +1,115 @@
+diff --git a/llvm/lib/Frontend/OpenMP/CMakeLists.txt b/llvm/lib/Frontend/OpenMP/CMakeLists.txt
+index e60b59c12..f65ca3b24 100644
+--- a/llvm/lib/Frontend/OpenMP/CMakeLists.txt
++++ b/llvm/lib/Frontend/OpenMP/CMakeLists.txt
+@@ -1,3 +1,14 @@
++# Tools that only need the OpenMP directive/clause tables (clang-format,
++# clang-tidy, clangd) can set LLVM_FRONTEND_OPENMP_TABLES_ONLY=ON. The
++# OpenMPIRBuilder is then not linkable, but Analysis, TransformUtils,
++# ScalarOpts, ... are no longer built just for it.
++option(LLVM_FRONTEND_OPENMP_TABLES_ONLY "Link LLVMFrontendOpenMP without its IRBuilder dependencies" OFF)
++set(LLVM_FRONTEND_OPENMP_LINK_COMPONENTS Core Support TargetParser Demangle FrontendDirective)
++if(NOT LLVM_FRONTEND_OPENMP_TABLES_ONLY)
++  list(APPEND LLVM_FRONTEND_OPENMP_LINK_COMPONENTS
++    TransformUtils Analysis MC Scalar BitReader FrontendOffloading FrontendAtomic)
++endif()
++
+ add_llvm_component_library(LLVMFrontendOpenMP
+   OMP.cpp
+   OMPContext.cpp
+@@ -13,16 +24,5 @@ add_llvm_component_library(LLVMFrontendOpenMP
+   omp_gen
+ 
+   LINK_COMPONENTS
+-  Core
+-  Support
+-  TargetParser
+-  TransformUtils
+-  Analysis
+-  Demangle
+-  MC
+-  Scalar
+-  BitReader
+-  FrontendOffloading
+-  FrontendAtomic
+-  FrontendDirective
++  ${LLVM_FRONTEND_OPENMP_LINK_COMPONENTS}
+   )
+diff --git a/llvm/lib/Frontend/OpenMP/OMP.cpp b/llvm/lib/Frontend/OpenMP/OMP.cpp
+index 86e144624..da2fc39b5 100644
+--- a/llvm/lib/Frontend/OpenMP/OMP.cpp
++++ b/llvm/lib/Frontend/OpenMP/OMP.cpp
+@@ -272,3 +272,23 @@ std::string deconstructOpenMPKernelName(StringRef KernelName,
+   return demangle(PrettyName.take_front(LineIdx));
+ }
+ } // namespace llvm::omp
++
++// Defined here rather than in OMPIRBuilder.cpp: clang's ASTContext calls it, and
++// keeping it out of OMPIRBuilder.o lets tools that do not generate code (e.g.
++// clang-tidy, clangd) link without the IRBuilder's Analysis/Transforms deps.
++unsigned
++llvm::OpenMPIRBuilder::getOpenMPDefaultSimdAlign(const Triple &TargetTriple,
++                                                 const StringMap<bool> &Features) {
++  if (TargetTriple.isX86()) {
++    if (Features.lookup("avx512f"))
++      return 512;
++    else if (Features.lookup("avx"))
++      return 256;
++    return 128;
++  }
++  if (TargetTriple.isPPC())
++    return 128;
++  if (TargetTriple.isWasm())
++    return 128;
++  return 0;
++}
+diff --git a/llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp b/llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp
+index f8c1999fe..7bfab79c2 100644
+--- a/llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp
++++ b/llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp
+@@ -7269,23 +7269,6 @@ void OpenMPIRBuilder::createIfVersion(CanonicalLoopInfo *CanonicalLoop,
+   L->addBasicBlockToLoop(ThenBlock, LI);
+ }
+ 
+-unsigned
+-OpenMPIRBuilder::getOpenMPDefaultSimdAlign(const Triple &TargetTriple,
+-                                           const StringMap<bool> &Features) {
+-  if (TargetTriple.isX86()) {
+-    if (Features.lookup("avx512f"))
+-      return 512;
+-    else if (Features.lookup("avx"))
+-      return 256;
+-    return 128;
+-  }
+-  if (TargetTriple.isPPC())
+-    return 128;
+-  if (TargetTriple.isWasm())
+-    return 128;
+-  return 0;
+-}
+-
+ void OpenMPIRBuilder::applySimd(CanonicalLoopInfo *CanonicalLoop,
+                                 MapVector<Value *, Value *> AlignedVars,
+                                 Value *IfCond, OrderKind Order,
+diff --git a/llvm/lib/ProfileData/CMakeLists.txt b/llvm/lib/ProfileData/CMakeLists.txt
+index a8426609d..fe155422a 100644
+--- a/llvm/lib/ProfileData/CMakeLists.txt
++++ b/llvm/lib/ProfileData/CMakeLists.txt
+@@ -1,3 +1,8 @@
++# Only needed by the memprof reader; see LLVM_FRONTEND_OPENMP_TABLES_ONLY.
++if(NOT LLVM_FRONTEND_OPENMP_TABLES_ONLY)
++  set(LLVM_PROFILEDATA_SYMBOLIZE Symbolize)
++endif()
++
+ add_llvm_component_library(LLVMProfileData
+   DataAccessProf.cpp
+   ETMTraceDecoder.cpp
+@@ -34,7 +39,7 @@ add_llvm_component_library(LLVMProfileData
+   Object
+   Support
+   Demangle
+-  Symbolize
++  ${LLVM_PROFILEDATA_SYMBOLIZE}
+   DebugInfoDWARF
+   DebugInfoDWARFLowLevel
+   TargetParser

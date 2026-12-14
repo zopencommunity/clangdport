@@ -1,0 +1,45 @@
+diff --git a/clang/lib/StaticAnalyzer/Checkers/VAListChecker.cpp b/clang/lib/StaticAnalyzer/Checkers/VAListChecker.cpp
+index c1ac60156..bf298eae7 100644
+--- a/clang/lib/StaticAnalyzer/Checkers/VAListChecker.cpp
++++ b/clang/lib/StaticAnalyzer/Checkers/VAListChecker.cpp
+@@ -65,7 +65,7 @@ class VAListChecker : public Checker<check::PreCall, check::PreStmt<VAArgExpr>,
+   };
+   static const SmallVector<VAListAccepter, 15> VAListAccepters;
+   static const CallDescriptionSet VaStart;
+-  static const CallDescription VaEnd, VaCopy;
++  static const CallDescriptionSet VaEnd, VaCopy;
+ 
+ public:
+   void checkPreStmt(const VAArgExpr *VAA, CheckerContext &C) const;
+@@ -136,20 +136,25 @@ const SmallVector<VAListChecker::VAListAccepter, 15>
+ 
+ const CallDescriptionSet VAListChecker::VaStart{
+     {CDM::CLibrary, {"__builtin_va_start"}},
+-    {CDM::CLibrary, {"__builtin_c23_va_start"}}};
++    {CDM::CLibrary, {"__builtin_c23_va_start"}},
++    {CDM::CLibrary, {"__builtin_zos_va_start"}}};
+ 
+-const CallDescription VAListChecker::VaCopy(CDM::CLibrary,
+-                                            {"__builtin_va_copy"}, 2),
+-    VAListChecker::VaEnd(CDM::CLibrary, {"__builtin_va_end"}, 1);
++const CallDescriptionSet VAListChecker::VaCopy{
++    {CDM::CLibrary, {"__builtin_va_copy"}, 2},
++    {CDM::CLibrary, {"__builtin_zos_va_copy"}, 2}};
++
++const CallDescriptionSet VAListChecker::VaEnd{
++    {CDM::CLibrary, {"__builtin_va_end"}, 1},
++    {CDM::CLibrary, {"__builtin_zos_va_end"}, 1}};
+ } // end anonymous namespace
+ 
+ void VAListChecker::checkPreCall(const CallEvent &Call,
+                                  CheckerContext &C) const {
+   if (VaStart.contains(Call))
+     checkVAListStartCall(Call, C);
+-  else if (VaCopy.matches(Call))
++  else if (VaCopy.contains(Call))
+     checkVAListCopyCall(Call, C);
+-  else if (VaEnd.matches(Call))
++  else if (VaEnd.contains(Call))
+     checkVAListEndCall(Call, C);
+   else {
+     for (const auto &FuncInfo : VAListAccepters) {

@@ -1,0 +1,24 @@
+diff --git a/clang/lib/Basic/SourceManager.cpp b/clang/lib/Basic/SourceManager.cpp
+index 5540aad..ff63f82 100644
+--- a/clang/lib/Basic/SourceManager.cpp
++++ b/clang/lib/Basic/SourceManager.cpp
+@@ -635,8 +635,19 @@ FileID SourceManager::createFileIDImpl(ContentCache &File, StringRef Filename,
+     return FileID::get(LoadedID);
+   }
+   unsigned FileSize = File.getSize();
++#ifdef __MVS__
++  // Do not ask needConversion() by name: a relative name such as
++  // "../include/x.h" resolves against the process working directory, not the
++  // working directory of the file system the file was read through (clangd
++  // uses the "directory" of the compile command). The size would then stay at
++  // the on-disk size while the buffer is converted and larger, and locations
++  // near the end of the file would fall outside its FileID. Compare against
++  // the buffer itself instead.
++  {
++#else
+   llvm::ErrorOr<bool> NeedConversion = llvm::needConversion(Filename);
+   if (NeedConversion && *NeedConversion) {
++#endif
+     // Buffer size may increase due to potential z/OS EBCDIC to UTF-8
+     // conversion.
+     if (std::optional<llvm::MemoryBufferRef> Buffer =
